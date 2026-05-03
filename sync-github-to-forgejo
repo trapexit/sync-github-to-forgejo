@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Create Forgejo mirror repositories for repos owned by a GitHub account."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from dataclasses import dataclass
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+
+class ApiError(RuntimeError):
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True)
+class Config:
+    github_token: str
+    forgejo_token: str
+    forgejo_url: str
+    github_api_url: str
+    public_only: bool
+    include_forks: bool
+    include_archived: bool
+    dry_run: bool
+
+
+def parse_args() -> Config:
+    parser = argparse.ArgumentParser(
+        description="Create Forgejo mirror repositories for repos owned by a GitHub account."
+    )
+    parser.add_argument(
+        "--github-api-url",
+        default=os.environ.get("GITHUB_API_URL", "https://api.github.com"),
+        help="GitHub API base URL. Defaults to https://api.github.com or GITHUB_API_URL.",
+    )
+    parser.add_argument(
+        "--forgejo-url",
+        default=os.environ.get("FORGEJO_URL"),
+        help="Forgejo base URL. Defaults to FORGEJO_URL.",
+    )
+    parser.add_argument(
+        "--public-only",
+        action="store_true",
+        help="Skip private GitHub repositories.",
+    )
+    parser.add_argument(
+        "--include-forks",
+        action="store_true",
+        help="Include forked GitHub repositories.",
+    )
+    parser.add_argument(
+        "--include-archived",
+        action="store_true",
+        help="Include archived GitHub repositories.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would happen without creating mirrors.",
+    )
+    args = parser.parse_args()
+
+    github_token = os.environ.get("GITHUB_TOKEN")
+    forgejo_token = os.environ.get("FORGEJO_TOKEN")
+
+    missing = []
+    if not github_token:
+        missing.append("GITHUB_TOKEN")
+    if not forgejo_token:
+        missing.append("FORGEJO_TOKEN")
+    if not args.forgejo_url:
+        missing.append("FORGEJO_URL")
+    if missing:
+        parser.error(f"missing required configuration: {', '.join(missing)}")
+
+    return Config(
+        github_token=github_token,
+        forgejo_token=forgejo_token,
+        forgejo_url=args.forgejo_url.rstrip("/"),
+        github_api_url=args.github_api_url.rstrip("/"),
+        public_only=args.public_only,
+        include_forks=args.include_forks,
+        include_archived=args.include_archived,
+        dry_run=args.dry_run,
+    )
+
+
+def redact(text: str, values: list[str]) -> str:
+    redacted = text
+    for value in values:
+        if value:
+            redacted = redacted.replace(value, "<redacted>")
+    return redacted
+
+
+def response_error_message(response_body: str, fallback: str) -> str:
+    if not response_body.strip():
+        return fallback
+
+    try:
+        data = json.loads(response_body)
+    except json.JSONDecodeError:
+        return response_body.strip()
+
+    if isinstance(data, dict):
+        for key in ("message", "error"):
+            if data.get(key):
+                return str(data[key])
+    return response_body.strip()
+
+
+def request_json(
+    method: str,
+    url: str,
+    token: str,
+    payload: dict[str, Any] | None = None,
+    accept: str = "application/json",
+    redact_values: list[str] | None = None,
+) -> tuple[Any, dict[str, str], int]:
+    body = None
+    secrets = [token, *(redact_values or [])]
+    headers = {
+        "Accept": accept,
+        "Authorization": f"token {token}",
+        "User-Agent": "sync-github-to-forgejo",
+    }
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = Request(url, data=body, headers=headers, method=method)
+    try:
+        with urlopen(req, timeout=60) as response:
+            response_body = response.read().decode("utf-8")
+            data = json.loads(response_body) if response_body else None
+            return data, dict(response.headers.items()), response.status
+    except HTTPError as exc:
+        response_body = exc.read().decode("utf-8", errors="replace")
+        message = response_error_message(response_body, str(exc.reason))
+        error = f"{method} {url} failed with HTTP {exc.code}: {message}"
+        raise ApiError(redact(error, secrets), exc.code) from exc
+    except URLError as exc:
+        error = f"{method} {url} failed: {exc.reason}"
+        raise ApiError(redact(error, secrets)) from exc
+
+
+def next_link(headers: dict[str, str]) -> str | None:
+    link = headers.get("Link") or headers.get("link")
+    if not link:
+        return None
+
+    for part in link.split(","):
+        url_part, _, rel_part = part.strip().partition(";")
+        if 'rel="next"' not in rel_part:
+            continue
+        return url_part.strip()[1:-1]
+    return None
+
+
+def github_repos(config: Config) -> list[dict[str, Any]]:
+    query = urlencode({"affiliation": "owner", "per_page": "100", "sort": "full_name"})
+    url = f"{config.github_api_url}/user/repos?{query}"
+    repos: list[dict[str, Any]] = []
+
+    while url:
+        data, headers, _ = request_json("GET", url, config.github_token)
+        if not isinstance(data, list):
+            raise ApiError("GitHub returned an unexpected response while listing repositories")
+        repos.extend(data)
+        url = next_link(headers)
+
+    return repos
+
+
+def forgejo_login(config: Config) -> str:
+    data, _, _ = request_json("GET", f"{config.forgejo_url}/api/v1/user", config.forgejo_token)
+    if not isinstance(data, dict) or not data.get("login"):
+        raise ApiError("Forgejo returned an unexpected response while reading authenticated user")
+    return str(data["login"])
+
+
+def forgejo_repo_exists(config: Config, owner: str, repo_name: str) -> bool:
+    owner_path = quote(owner, safe="")
+    repo_path = quote(repo_name, safe="")
+    url = f"{config.forgejo_url}/api/v1/repos/{owner_path}/{repo_path}"
+    try:
+        request_json("GET", url, config.forgejo_token)
+        return True
+    except ApiError as exc:
+        if exc.status == 404:
+            return False
+        raise
+
+
+def create_forgejo_mirror(config: Config, owner: str, repo: dict[str, Any]) -> None:
+    payload = {
+        "clone_addr": repo["clone_url"],
+        "repo_name": repo["name"],
+        "repo_owner": owner,
+        "mirror": True,
+        "private": bool(repo.get("private")),
+        "description": repo.get("description") or "",
+        "auth_token": config.github_token,
+    }
+    request_json(
+        "POST",
+        f"{config.forgejo_url}/api/v1/repos/migrate",
+        config.forgejo_token,
+        payload,
+        redact_values=[config.github_token],
+    )
+
+
+def should_skip(config: Config, repo: dict[str, Any]) -> str | None:
+    if repo.get("private") and config.public_only:
+        return "private"
+    if repo.get("fork") and not config.include_forks:
+        return "fork"
+    if repo.get("archived") and not config.include_archived:
+        return "archived"
+    if not repo.get("clone_url") or not repo.get("name"):
+        return "missing clone URL or name"
+    return None
+
+
+def main() -> int:
+    config = parse_args()
+
+    try:
+        owner = forgejo_login(config)
+        repos = github_repos(config)
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    failures = 0
+    created = 0
+    planned = 0
+    skipped = 0
+
+    print(f"Forgejo target user: {owner}")
+    print(f"GitHub repositories found: {len(repos)}")
+
+    for repo in repos:
+        full_name = repo.get("full_name") or repo.get("name") or "<unknown>"
+        repo_name = repo.get("name")
+        skip_reason = should_skip(config, repo)
+        if skip_reason:
+            skipped += 1
+            print(f"skip {full_name}: {skip_reason}")
+            continue
+
+        try:
+            if forgejo_repo_exists(config, owner, str(repo_name)):
+                skipped += 1
+                print(f"skip {full_name}: already exists on Forgejo")
+                continue
+
+            if config.dry_run:
+                planned += 1
+                print(f"would create mirror: {full_name} -> {owner}/{repo_name}")
+                continue
+
+            create_forgejo_mirror(config, owner, repo)
+            created += 1
+            print(f"created mirror: {full_name} -> {owner}/{repo_name}")
+        except ApiError as exc:
+            failures += 1
+            print(f"error syncing {full_name}: {exc}", file=sys.stderr)
+
+    if config.dry_run:
+        print(f"Summary: planned={planned} skipped={skipped} failed={failures}")
+    else:
+        print(f"Summary: created={created} skipped={skipped} failed={failures}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
